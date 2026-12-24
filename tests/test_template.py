@@ -7,6 +7,7 @@ Tests YAML template loading, date formatting, and post text generation.
 import json
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -324,6 +325,15 @@ def test_event_url_resolution():
             (302, '/event/123', hub_url),      # relative Location
             (301, None, original),             # no Location
             (301, 'javascript:x', original),   # not a web URL
+            (302, 'http://', original),        # no host
+            (302, 'https://hub.yamanashi.dev', original),   # hub top page
+            (302, 'https://hub.yamanashi.dev/', original),
+            (302, '/?from=event', original),
+            (302, '/event/event_123%40connpass.com', original),  # requested URL
+            (302, '/event/event_123@connpass.com/', original),
+            # raw UTF-8 as decoded by http.client, a space, and an existing escape
+            (302, 'https://e.com/イベ ント%20a?x=1&y=2'.encode().decode('latin-1'),
+             'https://e.com/%E3%82%A4%E3%83%99%20%E3%83%B3%E3%83%88%20a?x=1&y=2'),
             (200, None, original),
             (404, None, original),
         ]
@@ -341,6 +351,22 @@ def test_event_url_resolution():
             conn_class.return_value.request.side_effect = TimeoutError('timed out')
             assert app.resolve_event_url(uid, original) == original
         print("✅ Falls back on network error")
+        
+        # The deadline covers the whole lookup, not each socket operation
+        with patch('app.http.client.HTTPSConnection') as conn_class, \
+             patch('app.HUB_TIMEOUT_SECONDS', 0.1):
+            conn_class.return_value.request.side_effect = lambda *a, **k: time.sleep(1)
+            started = time.monotonic()
+            assert app.resolve_event_url(uid, original) == original
+            assert time.monotonic() - started < 0.8
+        print("✅ Falls back when the overall deadline passes")
+        
+        with patch('app.http.client.HTTPSConnection') as conn_class:
+            response = conn_class.return_value.getresponse.return_value
+            response.status = 301
+            response.getheader.return_value = hub_url
+            assert app.resolve_event_url(123456, original) == hub_url
+        print("✅ Accepts a non-string uid")
         
         # The handler posts the resolved URL but records the original one
         detail = {

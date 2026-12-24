@@ -3,10 +3,11 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime
 from typing import Any, Dict, Optional
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import boto3
 import yaml
@@ -53,6 +54,7 @@ X_MAX_LENGTH = 280
 
 # Event hub configuration
 HUB_HOST = 'hub.yamanashi.dev'
+# Upper limit for the whole lookup, including DNS and all connection attempts
 HUB_TIMEOUT_SECONDS = 5
 # The hub rejects Python's default User-Agent with 403, so send an explicit one
 HUB_USER_AGENT = 'event-stream-consumer/1.0'
@@ -160,32 +162,68 @@ def is_posted(uid: str) -> bool:
         return False
 
 
-def resolve_event_url(uid: str, fallback_url: str) -> str:
-    """Return the URL the event hub redirects to for uid.
-
-    Falls back to fallback_url if the hub does not answer with a 301/302
-    redirect, so that a hub problem never prevents posting.
-    """
-    path = f"/event/{quote(uid, safe='')}"
+def fetch_hub_redirect(uid: str) -> Optional[str]:
+    """Return the event page URL the hub redirects uid to, or None if unusable."""
+    path = f"/event/{quote(str(uid), safe='')}"
     conn = http.client.HTTPSConnection(HUB_HOST, timeout=HUB_TIMEOUT_SECONDS)
     try:
         # http.client does not follow redirects, so Location can be read directly
         conn.request('GET', path, headers={'User-Agent': HUB_USER_AGENT})
         response = conn.getresponse()
+        status = response.status
         location = response.getheader('Location')
-        if response.status in (301, 302) and location:
-            # Location may be a relative URL
-            resolved_url = urljoin(f"https://{HUB_HOST}{path}", location)
-            if urlsplit(resolved_url).scheme in ('http', 'https'):
-                logger.info(f"Resolved event URL for {uid}: {resolved_url}")
-                return resolved_url
-        logger.warning(
-            f"No usable redirect for {uid} (status: {response.status}), using event_url"
-        )
-    except (OSError, http.client.HTTPException, ValueError) as e:
-        logger.warning(f"Failed to resolve event URL for {uid}, using event_url: {e}")
     finally:
         conn.close()
+    
+    if status not in (301, 302) or not location:
+        logger.warning(f"No redirect for {uid} (status: {status})")
+        return None
+    
+    # http.client decodes headers as Latin-1: restore the original bytes and
+    # percent-encode anything not allowed in a URL (existing escapes are kept)
+    location = quote(location.encode('latin-1'), safe="%/:?#[]@!$&'()*+,;=")
+    url = urljoin(f"https://{HUB_HOST}{path}", location)  # may be relative
+    
+    parts = urlsplit(url)
+    target_path = unquote(parts.path).rstrip('/')
+    is_event_page = parts.scheme in ('http', 'https') and bool(parts.hostname)
+    if parts.hostname == HUB_HOST and target_path in ('', unquote(path)):
+        # The hub's top page, or a redirect back to the requested URL
+        is_event_page = False
+    if not is_event_page:
+        logger.warning(f"Unusable redirect target for {uid}: {url}")
+        return None
+    return url
+
+
+def resolve_event_url(uid: str, fallback_url: str) -> str:
+    """Return the URL the event hub redirects to for uid.
+
+    Falls back to fallback_url if no usable redirect is obtained within
+    HUB_TIMEOUT_SECONDS, so that a hub problem never prevents posting.
+    """
+    result = []
+    
+    def lookup() -> None:
+        try:
+            result.append(fetch_hub_redirect(uid))
+        except Exception as e:
+            logger.warning(f"Failed to resolve event URL for {uid}: {e}")
+            result.append(None)
+    
+    # Socket timeouts apply per operation and per address, and do not cover DNS,
+    # so run the lookup in a thread to enforce an overall deadline
+    thread = threading.Thread(target=lookup, daemon=True)
+    thread.start()
+    thread.join(HUB_TIMEOUT_SECONDS)
+    
+    if not result:
+        logger.warning(f"Timed out resolving event URL for {uid}")
+    resolved_url = result[0] if result else None
+    if resolved_url:
+        logger.info(f"Resolved event URL for {uid}: {resolved_url}")
+        return resolved_url
+    logger.warning(f"Using event_url for {uid}: {fallback_url}")
     return fallback_url
 
 

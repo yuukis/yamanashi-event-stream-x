@@ -175,7 +175,8 @@ https://example.com/events/123 #yamanashi #python
 ### Event URL
 
 The posted URL is the redirect target (HTTP 301/302) of `https://hub.yamanashi.dev/event/{uid}`.
-If the hub returns any other status or cannot be reached, the `event_url` from the event is used instead.
+The `event_url` from the event is used instead if the hub returns any other status, cannot be reached,
+does not answer within 5 seconds in total, or redirects to its top page or back to the requested URL.
 DynamoDB always stores the original `event_url`.
 
 ### Date Format Logic
