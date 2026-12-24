@@ -15,6 +15,7 @@ AWS Lambda application that consumes Yamanashi event data from Amazon EventBridg
 - `extract_detail()`: Parse EventBridge event  
 - `validate_detail()`: Validate required fields
 - `is_posted()`: Check DynamoDB for duplicates
+- `resolve_event_url()`: Resolve the URL to post via the event hub redirect
 - `build_post_text()`: Generate formatted post
 - `format_started_at()`: Format date/time for display
 - `truncate_text()`: Handle text length limits
@@ -170,6 +171,13 @@ Pythonもくもく会 - 春のプログラミング祭り
 🗓️3/30(月) 19:00-
 https://example.com/events/123 #yamanashi #python
 ```
+
+### Event URL
+
+The posted URL is the redirect target (HTTP 301/302) of `https://hub.yamanashi.dev/event/{uid}`.
+The `event_url` from the event is used instead if the hub returns any other status, cannot be reached,
+does not answer within 5 seconds in total, or redirects to its top page or back to the requested URL.
+DynamoDB always stores the original `event_url`.
 
 ### Date Format Logic
 
