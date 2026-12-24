@@ -1,3 +1,4 @@
+import http.client
 import json
 import logging
 import os
@@ -5,6 +6,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, Optional
 from pathlib import Path
+from urllib.parse import quote, urljoin, urlsplit
 
 import boto3
 import yaml
@@ -49,6 +51,12 @@ DRY_RUN = os.getenv('DRY_RUN', 'false').lower() == 'true'
 # X post length limit  
 X_MAX_LENGTH = 280
 
+# Event hub configuration
+HUB_HOST = 'hub.yamanashi.dev'
+HUB_TIMEOUT_SECONDS = 5
+# The hub rejects Python's default User-Agent with 403, so send an explicit one
+HUB_USER_AGENT = 'event-stream-consumer/1.0'
+
 # Template configuration
 TEMPLATE_CONFIG = None
 
@@ -91,7 +99,9 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             return {'statusCode': 200, 'body': 'already_posted'}
         
         # Build post text
-        post_text = build_post_text(detail)
+        # (the original event_url is kept in detail for the DynamoDB record)
+        post_url = resolve_event_url(uid, detail['event_url'])
+        post_text = build_post_text({**detail, 'event_url': post_url})
         logger.info(f"Post text length: {len(post_text)}")
         logger.debug(f"Post text: {post_text}")
         
@@ -148,6 +158,35 @@ def is_posted(uid: str) -> bool:
     except ClientError as e:
         logger.error(f"Failed to check if posted: {e}")
         return False
+
+
+def resolve_event_url(uid: str, fallback_url: str) -> str:
+    """Return the URL the event hub redirects to for uid.
+
+    Falls back to fallback_url if the hub does not answer with a 301/302
+    redirect, so that a hub problem never prevents posting.
+    """
+    path = f"/event/{quote(uid, safe='')}"
+    conn = http.client.HTTPSConnection(HUB_HOST, timeout=HUB_TIMEOUT_SECONDS)
+    try:
+        # http.client does not follow redirects, so Location can be read directly
+        conn.request('GET', path, headers={'User-Agent': HUB_USER_AGENT})
+        response = conn.getresponse()
+        location = response.getheader('Location')
+        if response.status in (301, 302) and location:
+            # Location may be a relative URL
+            resolved_url = urljoin(f"https://{HUB_HOST}{path}", location)
+            if urlsplit(resolved_url).scheme in ('http', 'https'):
+                logger.info(f"Resolved event URL for {uid}: {resolved_url}")
+                return resolved_url
+        logger.warning(
+            f"No usable redirect for {uid} (status: {response.status}), using event_url"
+        )
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        logger.warning(f"Failed to resolve event URL for {uid}, using event_url: {e}")
+    finally:
+        conn.close()
+    return fallback_url
 
 
 def normalize_hashtag(hashtag: Optional[str]) -> Optional[str]:

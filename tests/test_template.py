@@ -31,6 +31,14 @@ except ImportError as e:
     print(f"Warning: Could not import app module - template tests will be skipped: {e}")
 
 
+class FixedDatetime(datetime):
+    """datetime whose now() is fixed, so year-dependent output is stable."""
+    
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 3, 1, 12, 0, tzinfo=tz)
+
+
 def test_template_config_loading():
     """Test that template configuration loads correctly."""
     print("=== Template Configuration Loading Test ===")
@@ -61,6 +69,7 @@ def test_template_config_loading():
         return False
 
 
+@patch('app.datetime', FixedDatetime)
 def test_date_formatting():
     """Test date formatting with year logic and trailing dash."""
     print("\n=== Date Formatting Test ===")
@@ -101,6 +110,7 @@ def test_date_formatting():
         return False
 
 
+@patch('app.datetime', FixedDatetime)
 def test_post_text_generation():
     """Test post text generation with various combinations."""
     print("\n=== Post Text Generation Test ===")
@@ -180,6 +190,7 @@ def test_post_text_generation():
         return False
 
 
+@patch('app.datetime', FixedDatetime)
 def test_text_truncation():
     """Test text truncation functionality with long content."""
     print("\n=== Text Truncation Test ===")
@@ -294,6 +305,73 @@ def test_error_handling():
         return False
 
 
+def test_event_url_resolution():
+    """Test resolving the post URL via the event hub redirect."""
+    print("\n=== Event URL Resolution Test ===")
+    
+    if not TEMPLATE_AVAILABLE:
+        print("❌ SKIPPED: Template not available")
+        return False
+    
+    uid = 'event_123@connpass.com'
+    original = 'https://example.connpass.com/event/123/'
+    hub_url = 'https://hub.yamanashi.dev/event/123'
+    
+    try:
+        cases = [
+            (301, hub_url, hub_url),
+            (302, hub_url, hub_url),
+            (302, '/event/123', hub_url),      # relative Location
+            (301, None, original),             # no Location
+            (301, 'javascript:x', original),   # not a web URL
+            (200, None, original),
+            (404, None, original),
+        ]
+        for status, location, expected in cases:
+            with patch('app.http.client.HTTPSConnection') as conn_class:
+                conn = conn_class.return_value
+                conn.getresponse.return_value.status = status
+                conn.getresponse.return_value.getheader.return_value = location
+                result = app.resolve_event_url(uid, original)
+                assert result == expected, f"{status} {location}: got {result}"
+                assert conn.request.call_args.args == ('GET', '/event/event_123%40connpass.com')
+            print(f"✅ Status {status}, Location {location}")
+        
+        with patch('app.http.client.HTTPSConnection') as conn_class:
+            conn_class.return_value.request.side_effect = TimeoutError('timed out')
+            assert app.resolve_event_url(uid, original) == original
+        print("✅ Falls back on network error")
+        
+        # The handler posts the resolved URL but records the original one
+        detail = {
+            'uid': uid,
+            'title': 'テストイベント',
+            'started_at': '2026-03-30T19:00:00+09:00',
+            'event_url': original
+        }
+        event = {
+            'source': 'yamanashi.tech.events',
+            'detail-type': 'event.created',
+            'detail': detail
+        }
+        with patch('app.resolve_event_url', return_value=hub_url), \
+             patch('app.is_posted', return_value=False), \
+             patch('app.DRY_RUN', False), \
+             patch('app.post_to_x') as post, \
+             patch('app.mark_posted') as mark:
+            response = app.lambda_handler(event, None)
+            assert response['statusCode'] == 200, response
+            assert post.call_args.args[0].endswith(hub_url)
+            assert mark.call_args.args[0]['event_url'] == original
+        print("✅ Handler uses resolved URL in post text")
+        
+        return True
+        
+    except Exception as e:
+        print(f"❌ Event URL resolution test failed: {e}")
+        return False
+
+
 def run_all_tests():
     """Run all template tests."""
     print("🧪 Running Template Functionality Tests")
@@ -305,7 +383,8 @@ def run_all_tests():
         test_post_text_generation,
         test_text_truncation,
         test_hash_tag_handling,
-        test_error_handling
+        test_error_handling,
+        test_event_url_resolution
     ]
     
     passed = 0
